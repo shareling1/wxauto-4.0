@@ -4,13 +4,16 @@
 
 ## Moment 类
 
-### `GetMoments(refresh=False) -> List[MomentItem]`
+### `GetMoments(refresh=False, *, open_if_needed=True) -> List[MomentItem]`
 
 读取朋友圈动态列表。
 
 | 参数 | 说明 |
 |---|---|
-| `refresh` | 是否强制刷新缓存 |
+| `refresh` | 重新读取控件缓存，不请求微信服务器刷新 |
+| `open_if_needed` | 默认 True，可能切换页面。False 只查看主窗口内已可见的朋友圈列表，不导航、不复用旧缓存。 |
+
+只读示例：`wx.Moment.GetMoments(open_if_needed=False)`。返回 `[]` 也可能是页面关闭、控件不可见或无法识别，不能据此断定没有新动态。此参数不改变 `Like` 或 `Comment` 的前台操作行为。
 
 > **注意**：`refresh=True` 在微信 4.0.5 部分版本下可能返回 0 条。建议先 `wx.SwitchToMoments()`，等待几秒后再 `GetMoments(refresh=False)`。
 

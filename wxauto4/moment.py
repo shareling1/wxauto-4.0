@@ -36,7 +36,7 @@ def _lang(key: str) -> str:
     data = MOMENTS.get(key)
     if not data:
         return key
-    return data.get(WxParam.LANGUAGE, data.get('cn', key))
+    return data.get(WxParam.LANGUAGE) or data.get('cn') or key
 
 
 def _is_time_line(text: str) -> bool:
@@ -252,72 +252,34 @@ class MomentItem(BaseUISubWnd):
 class MomentList(BaseUISubWnd):
     """朋友圈时间线列表。"""
 
-    def __init__(self, parent: 'Moment'):
+    def __init__(self, parent: 'Moment', control: Optional[uia.Control] = None):
         self.parent = parent
         self.root = parent.root
-        self.control = self._locate_list(parent)
+        self.control = control if control is not None else self._locate_list(parent)
         # 初次定位失败时,等待朋友圈控件渲染后再重试一次,缓解 refresh=True 返回 0 条的问题
         if self.control is None:
             time.sleep(1.0)
             self.control = self._locate_list(parent)
         self._items: Optional[List[MomentItem]] = None
 
-    def _locate_list(self, parent: 'Moment') -> Optional[uia.Control]:
+    @staticmethod
+    def _locate_list(parent: 'Moment') -> Optional[uia.Control]:
         wxlog.debug('尝试定位朋友圈列表控件')
-        # 首先尝试通过常用 className 定位
-        candidates: Iterable[uia.Control] = []
-        try:
-            candidates = parent._api.control.GetChildren()
-        except Exception:
-            candidates = []
-
-        queue = list(candidates)
-        visited = set()
-
-        while queue:
-            ctrl = queue.pop(0)
-            if ctrl in visited:
-                continue
-            visited.add(ctrl)
-
-            class_name = getattr(ctrl, 'ClassName', '') or ''
-            automation_id = getattr(ctrl, 'AutomationId', '') or ''
-
-            children = []
+        # Never infer a timeline from the number of rows: chat/session lists also match.
+        queue = [parent._api.control]
+        remaining = 1500
+        while queue and remaining:
+            remaining -= 1
+            ctrl = queue.pop()
             try:
-                children = ctrl.GetChildren()
+                if ctrl.ControlTypeName == 'ListControl':
+                    if 'moment' in (ctrl.ClassName or '').lower() or 'moment' in (ctrl.AutomationId or '').lower():
+                        return ctrl
+                    # Do not inspect message or contact rows.
+                    continue
+                queue.extend(ctrl.GetChildren())
             except Exception:
-                children = []
-
-            if ctrl.ControlTypeName == 'ListControl':
-                # 启发式 1(原):ClassName 含 Moment / AutomationId 含 moment
-                if 'Moment' in class_name or 'moment' in automation_id.lower():
-                    wxlog.debug(f'找到疑似朋友圈列表控件(启发式 1):{class_name}')
-                    return ctrl
-
-                # 启发式 2(原):子节点含 Name='评论' 按钮
-                for child in children:
-                    try:
-                        if getattr(child, 'Name', '') == _lang('评论'):
-                            wxlog.debug('通过子元素匹配到朋友圈列表控件(启发式 2)')
-                            return ctrl
-                    except Exception:
-                        continue
-
-                # 启发式 3(新):ListControl 含多个列表项子节点,放宽匹配
-                # 微信 4.x 真实朋友圈列表 ClassName 常不含 Moment,只靠 ListControl+列表项
-                # 数量也能识别
-                list_item_count = sum(
-                    1 for c in children
-                    if getattr(c, 'ControlTypeName', '') in {'ListItemControl', 'CustomControl'}
-                )
-                if list_item_count >= 3:
-                    wxlog.debug(
-                        f'通过 ListControl + {list_item_count} 个列表项匹配朋友圈(启发式 3):{class_name}'
-                    )
-                    return ctrl
-
-            queue.extend(children)
+                continue
 
         wxlog.debug('未能定位到朋友圈列表控件')
         return None
@@ -373,7 +335,8 @@ class Moment:
             return self._list
 
         try:
-            self._wx.SwitchToMoments()
+            if not self._wx.SwitchToMoments():
+                return None
             time.sleep(0.2)
         except Exception:
             wxlog.debug('切换到朋友圈页面失败')
@@ -388,16 +351,27 @@ class Moment:
     # 对外接口
     # ------------------------------------------------------------------------------------------
 
-    def GetMoments(self, refresh: bool = False) -> List[MomentItem]:
+    def GetMoments(self, refresh: bool = False, *, open_if_needed: bool = True) -> List[MomentItem]:
         """获取朋友圈动态列表。
 
         Args:
-            refresh: 是否强制刷新控件缓存。
+            refresh: 是否强制刷新控件缓存，不发起网络刷新。
+            open_if_needed: False 时只读当前可见列表，不导航、不使用旧缓存。
 
         Returns:
             List[MomentItem]: 朋友圈动态对象列表。
         """
 
+        if not open_if_needed:
+            # Re-discover from the live UI. Never reuse a list from a closed window.
+            control = MomentList._locate_list(self)
+            try:
+                if control is None or control.IsOffscreen:
+                    return []
+            except Exception:
+                # The UIA provider may disappear when the user closes the page.
+                return []
+            return MomentList(self, control=control).get_items(refresh=True)
         moment_list = self._ensure_list()
         if not moment_list:
             return []
@@ -417,22 +391,20 @@ class Moment:
     # ------------------------------------------------------------------------------------------
 
     def _invoke_action_menu(self, item: MomentItem) -> Optional['MomentActionMenu']:
-        action_button = None
+        # Never right-click an arbitrary row or choose the first button (often an avatar).
+        if item.root is not self.root:
+            return None
         try:
-            for child in item.control.GetChildren():
-                if child.ControlTypeName == 'ButtonControl':
-                    action_button = child
-                    break
-        except Exception:
-            action_button = None
-
-        if action_button:
-            action_button.Click()
-        else:
-            try:
-                item.control.RightClick()
-            except Exception:
+            if item.control.IsOffscreen:
                 return None
+            buttons = [child for child in item.control.GetChildren()
+                       if child.ControlTypeName == 'ButtonControl'
+                       and child.Name in {'更多', '更多操作', '操作', 'More', 'More actions', '...', '…'}]
+            if len(buttons) != 1:
+                return None
+            buttons[0].Click()
+        except Exception:
+            return None
 
         menu = MomentActionMenu(item)
         if not menu.exists(0.5):
@@ -495,7 +467,7 @@ class MomentActionMenu(BaseUISubWnd):
                     children = []
                 for child in children:
                     name = getattr(child, 'Name', '')
-                    if name in {_lang('赞'), _lang('取消'), _lang('评论')}:
+                    if name in {_lang('赞'), '点赞', 'Like', '取消赞', '取消点赞', 'Unlike', _lang('评论')}:
                         return win
             time.sleep(0.05)
         return None
@@ -525,11 +497,9 @@ class MomentActionMenu(BaseUISubWnd):
         return None
 
     def like(self, cancel: bool = False) -> WxResponse:
-        target_names = [_lang('赞')]
-        if cancel:
-            target_names.insert(0, _lang('取消'))
-
-        button = self._find_button(target_names)
+        # Cancellation must never fall back to Like (or to an unrelated Cancel button).
+        names = ['取消赞', '取消点赞', 'Unlike'] if cancel else [_lang('赞'), '点赞', 'Like']
+        button = self._find_button(names)
         if not button:
             return WxResponse.failure('未找到点赞按钮')
         button.Click()

@@ -5,7 +5,6 @@ from pathlib import Path
 import math
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -122,17 +121,6 @@ def is_valid_image(file_path):
         return True
     except Exception as e:
         return False
-
-def delete_update_files():
-    home = Path.home()
-    update_dir = home / 'AppData' / 'Roaming' / 'Tencent' / 'xwechat' / 'update'
-    if update_dir.exists():
-        for file in update_dir.iterdir():
-            try:
-                shutil.rmtree(file) if file.is_dir() else file.unlink()
-            except (PermissionError, OSError):
-                pass
-
 
 # ============================================================================================================================================
 #                                                           消息解析方法

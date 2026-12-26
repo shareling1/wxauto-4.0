@@ -6,6 +6,7 @@ from wxauto4.utils.win32 import (
     FindWindow,
     GetAllWindows,
     GetPathByHwnd,
+    GetVersionByPath,
     get_windows_by_pid
 )
 from wxauto4.param import WxParam, WxResponse, PROJECT_NAME
@@ -134,40 +135,26 @@ class WeChatMainWnd(WeChatSubWnd):
     _ui_name: str = '微信'
 
     def __init__(self, nickname: str = None, hwnd: int = None):
+        from wxauto4.diagnostics import select_main
+
         self.root = self
         self.parent = self
-        if hwnd:
-            self._setup_ui(hwnd)
-        else:
-            wxs = [i for i in GetAllWindows() if i[1] == self._win_cls_name]
-            if len(wxs) == 0:
-                raise Exception('未找到已登录的微信主窗口')
-            for index, (hwnd, clsname, winname) in enumerate(wxs):
-                self._setup_ui(hwnd)
-                if self.control.ClassName == self._ui_cls_name:
-                    break
-                elif index+1 == len(wxs):
-                    raise Exception(f'未找到微信窗口：{nickname}')
-        # if NetErrInfoTipsBarWnd(self):
-        #     raise NetWorkError('微信无法连接到网络')
-        
-        print(f'初始化成功，获取到已登录窗口：{self.nickname}')
+        window = select_main(hwnd)
+        self.HWND = window.hwnd
+        self.control = window.root
+        self.version = window.version
+        self._setup_ui()
 
-    def _setup_ui(self, hwnd: int):
-        self.HWND = hwnd
-        self.control = uia.ControlFromHandle(hwnd)
-        if self.control is not None:
-            navigation_control = self.control.\
-                ToolBarControl(ClassName="mmui::MainTabBar", AutomationId='main_tabbar')
-            sessionbox_control = self.control.\
-                GroupControl(ClassName="mmui::ChatMasterView")
-            chatbox_control = self.control.\
-                GroupControl(ClassName="mmui::ChatMessagePage").\
-                CustomControl(ClassName="mmui::XSplitterView")
-            self._navigation_api = NavigationBox(navigation_control, self)
-            self._session_api = SessionBox(sessionbox_control, self)
-            self._chat_api = ChatBox(chatbox_control, self)
-            self.nickname = self.control.Name
+    def _setup_ui(self):
+        navigation = self.control.ToolBarControl(ClassName='mmui::MainTabBar', AutomationId='main_tabbar')
+        if not navigation.Exists(0):
+            navigation = self.control.ToolBarControl(ClassName='mmui::MainTabBar')
+        sessions = self.control.GroupControl(ClassName='mmui::ChatMasterView')
+        chat = self.control.GroupControl(ClassName='mmui::ChatMessagePage').CustomControl(ClassName='mmui::XSplitterView')
+        self._navigation_api = NavigationBox(navigation, self)
+        self._session_api = SessionBox(sessions, self)
+        self._chat_api = ChatBox(chat, self)
+        self.nickname = self.control.Name
 
     def __repr__(self):
         return f'<{PROJECT_NAME} - {self.__class__.__name__} object("{self.nickname}")>'
@@ -176,10 +163,18 @@ class WeChatMainWnd(WeChatSubWnd):
         return GetPathByHwnd(self.HWND)
     
     def _get_wx_dir(self):
-        wxdir = os.path.dirname(self._get_wx_path())
-        for d in os.listdir(wxdir):
-            if re.match(r'\d+\.\d+\.\d+\.\d+', d):
-                return os.path.join(wxdir, d)
+        path = self._get_wx_path()
+        if not path:
+            return None
+        wxdir = os.path.dirname(path)
+        version = GetVersionByPath(path)
+        if version:
+            current = os.path.join(wxdir, version)
+            return current if os.path.isdir(current) else None
+        # Multiple installed builds: never silently select a stale directory.
+        dirs = [entry.path for entry in os.scandir(wxdir)
+                if entry.is_dir() and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', entry.name)]
+        return dirs[0] if len(dirs) == 1 else None
 
     def _get_chatbox(
             self, 
